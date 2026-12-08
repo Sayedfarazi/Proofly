@@ -2,7 +2,6 @@ name: Build and release Proofly
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -11,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' && github.event.deleted != true
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 25
     steps:
@@ -75,15 +74,14 @@ jobs:
     timeout-minutes: 10
     concurrency: release-${{ github.ref }}
     permissions:
-      actions: read
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
 
-      - name: Publish the approved build
+      - name: Deliver the approved Proofly.zip
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,40 +89,104 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1" >&2; exit 1; }
+          verify_ref() {
+            local actual
+            actual=$(git ls-remote --refs origin "$1")
+            [[ "$actual" == "$2"$'\t'"$1" ]] || fail "Remote ref changed: $1"
+          }
+          verify_zip() {
+            (cd "$1" && printf '%s  Proofly.zip\n' "$digest" | sha256sum -c -)
+          }
+
           tag="$GITHUB_REF_NAME"
           version=$(python3 -c 'import plistlib; print(plistlib.load(open("Sources/Proofly/Info.plist", "rb"))["CFBundleShortVersionString"])')
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$tag" == "v$version" ]] || fail "Tag must match app version v$version"
           [[ "$(git for-each-ref --format='%(objecttype) %(tag)' "$GITHUB_REF")" == "tag $tag" ]] || fail "Expected an annotated version tag"
-          commit=$(git rev-parse "$GITHUB_REF^{commit}")
-          [[ "$commit" == "$(git rev-parse HEAD)" ]] || fail "Checkout differs from the tagged commit"
-          run=$(git for-each-ref --format='%(trailers:key=Build-Run,valueonly)' "$GITHUB_REF")
+          tag_oid=$(git rev-parse "$GITHUB_REF")
+          verify_ref "$GITHUB_REF" "$tag_oid"
+          source=$(git rev-parse "$GITHUB_REF^{commit}")
+          [[ "$source" == "$(git rev-parse HEAD)" ]] || fail "Checkout differs from the tagged commit"
+          git merge-base --is-ancestor "$source" refs/remotes/origin/main || fail "Tagged source is missing from main"
+          keys=$(git for-each-ref --format='%(trailers:only,keyonly)' "$GITHUB_REF" | sed '/^$/d' | LC_ALL=C sort)
+          [[ "$keys" == $'Publication\nSHA256' ]] || fail "Expected one SHA256 and one Publication trailer"
           digest=$(git for-each-ref --format='%(trailers:key=SHA256,valueonly)' "$GITHUB_REF")
-          [[ "$run" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || fail "Expected Build-Run and SHA256 trailers"
-          gh api "repos/$GH_REPO/actions/runs/$run" | jq -e --arg commit "$commit" --arg repo "$GH_REPO" '
-            .repository.full_name == $repo and .head_repository.full_name == $repo and
-            .path == ".github/workflows/macos.yml" and .head_branch == "main" and .head_sha == $commit and
-            (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .conclusion == "success"
-          ' >/dev/null
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid SHA256 trailer"
+          publication=$(git for-each-ref --format='%(trailers:key=Publication,valueonly)' "$GITHUB_REF")
+          [[ "$publication" == publish || "$publication" == draft ]] || fail "Publication must be publish or draft"
 
-          verify_zip() {
-            (cd "$1" && printf '%s  Proofly.zip\n' "$digest" | sha256sum -c -)
-          }
-          verify_tag() {
-            local current
-            current=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)
-            [[ "$current" == "$(git rev-parse "$GITHUB_REF")" ]] || fail "Release tag changed"
-          }
-          if ! gh release view "$tag" --json tagName >/dev/null 2>&1; then
-            incoming="$RUNNER_TEMP/incoming"
-            gh run download "$run" --name proofly-macos --dir "$incoming"
-            verify_zip "$incoming"
-            verify_tag
-            gh release create "$tag" "$incoming/Proofly.zip" --verify-tag --title "Proofly ${tag#v}" --notes ""
+          branch="refs/heads/release-delivery/$tag"
+          remote=$(git ls-remote --refs origin "$branch")
+          delivery=${remote%%$'\t'*}
+          payload="release-payload/Proofly.zip"
+          if [[ -n "$delivery" ]]; then
+            git fetch --no-tags origin "$branch"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$delivery" ]] || fail "Delivery branch changed"
+            [[ "$(git show -s --format=%P "$delivery")" == "$source" ]] || fail "Delivery must be a direct child of the tagged source"
+            [[ "$(git diff --no-renames --name-status "$source" "$delivery")" == $'A\t'"$payload" ]] || fail "Delivery must add only $payload"
+            [[ "$(git ls-tree "$delivery" -- "$payload" | cut -d' ' -f1,2)" == "100644 blob" ]] || fail "Expected a regular ZIP file"
+            git cat-file blob "$delivery:$payload" > "$RUNNER_TEMP/Proofly.zip"
+            verify_zip "$RUNNER_TEMP"
           fi
-          gh release view "$tag" --json isDraft,isPrerelease,body,assets | jq -e '
-            ((.isDraft or .isPrerelease) | not) and ((.body // "") == "") and
-            ([.assets[].name] == ["Proofly.zip"])
-          ' >/dev/null
-          gh release download "$tag" --pattern Proofly.zip --dir "$RUNNER_TEMP/published"
-          verify_zip "$RUNNER_TEMP/published"
-          verify_tag
+
+          title="Proofly $version"
+          metadata="$RUNNER_TEMP/release.json"
+          read_release() {
+            gh release view "$tag" --json databaseId,tagName,name,isDraft,isPrerelease,body,assets,author,url > "$metadata"
+            jq -e --arg tag "$tag" --arg title "$title" '
+              .tagName == $tag and .name == $title and .isPrerelease == false and
+              ((.body // "") == "") and (.isDraft | type) == "boolean" and (.assets | type) == "array"
+            ' "$metadata" >/dev/null || fail "Release metadata differs from the approved release"
+          }
+          require_own_draft() {
+            jq -e '.isDraft and .author.login == "github-actions[bot]"' "$metadata" >/dev/null || fail "Expected a draft created by GitHub Actions"
+          }
+          asset_identity() {
+            jq -er 'select([.assets[].name] == ["Proofly.zip"]) | select(.assets[0].id != null) |
+              [.databaseId, .assets[0].id] | @tsv' "$metadata"
+          }
+          verify_attachment() {
+            local identity
+            read_release
+            identity=$(asset_identity) || fail "Expected exactly one attached Proofly.zip"
+            gh release download "$tag" --pattern Proofly.zip --dir "$1"
+            verify_zip "$1"
+            verify_ref "$GITHUB_REF" "$tag_oid"
+            read_release
+            [[ "$(asset_identity)" == "$identity" ]] || fail "Release attachment changed"
+          }
+
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id")
+          if [[ -z "$releases" ]]; then
+            [[ -n "$delivery" ]] || fail "Delivery branch is missing"
+            verify_ref "$GITHUB_REF" "$tag_oid"
+            verify_ref "$branch" "$delivery"
+            gh release create "$tag" --verify-tag --target "$source" --title "$title" --notes "" --draft
+          elif [[ ! "$releases" =~ ^[1-9][0-9]*$ ]]; then
+            fail "Multiple releases match the same tag"
+          fi
+
+          read_release
+          if jq -e '.assets == []' "$metadata" >/dev/null; then
+            require_own_draft
+            [[ -n "$delivery" ]] || fail "Missing verified delivery for the empty draft"
+            verify_ref "$GITHUB_REF" "$tag_oid"
+            verify_ref "$branch" "$delivery"
+            gh release upload "$tag" "$RUNNER_TEMP/Proofly.zip"
+          fi
+          verify_attachment "$RUNNER_TEMP/received"
+          if [[ "$publication" == publish ]]; then
+            if jq -e '.isDraft' "$metadata" >/dev/null; then
+              require_own_draft
+              verify_ref "$GITHUB_REF" "$tag_oid"
+              if [[ -n "$delivery" ]]; then verify_ref "$branch" "$delivery"; fi
+              gh release edit "$tag" --draft=false
+              verify_attachment "$RUNNER_TEMP/published"
+            fi
+            jq -e '.isDraft == false' "$metadata" >/dev/null || fail "Release is still a draft"
+          elif jq -e '.isDraft' "$metadata" >/dev/null; then
+            editor=$(jq -er '.url | sub("/releases/tag/"; "/releases/edit/")' "$metadata")
+            printf '[Review the draft and publish Proofly](%s)\n' "$editor" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -n "$delivery" ]]; then
+            git push --force-with-lease="$branch:$delivery" origin ":$branch"
+          fi
