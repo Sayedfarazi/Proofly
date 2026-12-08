@@ -4,7 +4,7 @@ Proofly is a macOS app that proofreads and rewrites selected text where you’re
 
 **Proofly** offers Apple Intelligence and downloadable models. Both engines process your text on your Mac once their models are ready.
 
-[View releases](https://github.com/Sayedfarazi/Proofly/releases) · [Build Proofly on your Mac](#build-from-source)
+[Download the latest Proofly.zip](https://github.com/Sayedfarazi/Proofly/releases/latest/download/Proofly.zip)
 
 ## Install and try it
 
@@ -15,16 +15,6 @@ Proofly is a macOS app that proofreads and rewrites selected text where you’re
 The GitHub download uses an ad hoc signature and has no Apple notarization. macOS may ask you to approve the app before it opens. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445)
 
 At first launch, a fresh installation downloads **CoEdIT-XL** (2.34 GB, licensed for noncommercial use), including when Apple Intelligence is selected. The other independent models are optional.
-
-## Build from source
-
-On an Apple silicon Mac with Xcode 26 or later, run this command in Terminal from the project folder.
-
-```sh
-bash Scripts/build-app.sh -
-```
-
-The first build downloads the pinned llama.cpp framework. The script signs the app locally and prints the path to **Proofly.app**. Move it to **Applications** and enable Accessibility as described above.
 
 ## Keyboard shortcuts
 
